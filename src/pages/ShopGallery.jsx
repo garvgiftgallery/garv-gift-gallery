@@ -75,7 +75,27 @@ const ShopGallery = () => {
         const fetchedProducts = snapshot.docs.map(doc => {
           const data = doc.data();
           return {
-            id: doc.id, title: data.name || data.title || "", price: data.retail, image: data.imageUrl, images: data.images, stock: data.stock || 0, ws: data.ws || data.wholesalePrice, bulk: data.bulk || data.bulkPrice, moq: data.moq, retailMoq: data.retailMoq, wsMoq: data.wsMoq, bulkMoq: data.bulkMoq, packSize: data.packSize, cartonSize: data.cartonSize || null, desc: data.desc || "No description provided.", category: data.category || data.cat || '', tags: data.tags || [], variants: data.variants || [], variantLabel: data.variantLabel || 'Options', createdAt: data.createdAt?.toMillis ? data.createdAt.toMillis() : 0 
+            id: doc.id,
+            title: data.name || data.title || "",
+            price: data.retail,
+            image: data.imageUrl,
+            images: data.images,
+            stock: data.stock || 0,
+            ws: data.ws || data.wholesalePrice,
+            bulk: data.bulk || data.bulkPrice,
+            moq: data.moq,
+            retailMoq: data.retailMoq,
+            wsMoq: data.wsMoq,
+            bulkMoq: data.bulkMoq,
+            packSize: data.packSize,
+            cartonSize: data.cartonSize || null,
+            desc: data.desc || "No description provided.",
+            category: data.category || data.cat || '',
+            tags: data.tags || [],
+            variants: data.variants || [],
+            variantLabel: data.variantLabel || 'Options',
+            isPublished: data.isPublished === true,
+            createdAt: data.createdAt?.toMillis ? data.createdAt.toMillis() : 0
           };
         });
         setInventory(fetchedProducts);
@@ -88,10 +108,14 @@ const ShopGallery = () => {
     fetchAllProductsAndSettings();
   }, []);
 
-  const uniqueCategories = useMemo(() => {
-    const allCats = inventory.map(p => p.category);
-    return ['All', ...new Set(allCats.filter(cat => cat && cat.trim() !== ''))];
+  const publishedInventory = useMemo(() => {
+    return inventory.filter(p => p.isPublished === true);
   }, [inventory]);
+
+  const uniqueCategories = useMemo(() => {
+    const allCats = publishedInventory.map(p => p.category);
+    return ['All', ...new Set(allCats.filter(cat => cat && cat.trim() !== ''))];
+  }, [publishedInventory]);
 
   useEffect(() => {
     setIsFading(true);
@@ -118,7 +142,7 @@ const ShopGallery = () => {
   const handlePointerUp = () => setIsDragging(false);
 
   const processedInventory = useMemo(() => {
-    let filtered = inventory.filter((product) => {
+    let filtered = publishedInventory.filter((product) => {
       if (hideOutOfStock && !isInternalTeam && product.stock <= 0) {
         return false;
       }
@@ -141,7 +165,7 @@ const ShopGallery = () => {
       if (sortOrder === 'nameAsc') return a.title.localeCompare(b.title);
       return b.createdAt - a.createdAt;
     });
-  }, [inventory, searchQuery, selectedCategory, sortOrder, hideOutOfStock, isInternalTeam]);
+  }, [publishedInventory, searchQuery, selectedCategory, sortOrder, hideOutOfStock, isInternalTeam]);
 
   // ✨ PERFECTED ULTRA-WIDE ALIGNMENT
   const getGridStyle = () => {

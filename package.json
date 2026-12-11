@@ -11,6 +11,7 @@
     "tw-init": "tailwindcss init -p"
   },
   "dependencies": {
+    "@google/generative-ai": "^0.24.1",
     "debug": "^4.4.3",
     "dompurify": "^3.4.1",
     "firebase": "^12.12.0",

@@ -28,6 +28,7 @@ const AdminDashboard = () => {
 
   // --- Filter & Drag States ---
   const [showMissingImagesOnly, setShowMissingImagesOnly] = useState(false);
+  const [publishFilter, setPublishFilter] = useState('all'); // 'all' | 'live' | 'drafts'
   const [dragOverCardId, setDragOverCardId] = useState(null);
 
   // --- CUSTOMER TAB STATES ---
@@ -156,10 +157,15 @@ const AdminDashboard = () => {
   const openDrawer = (type, item = null) => {
     setDrawerType(type);
     if (type === 'product') {
-      setSelectedItem(item || { 
-        name: '', retail: 0, ws: 0, bulk: 0, retailMoq: 1, wsMoq: 1, bulkMoq: 1, 
-        packSize: 1, cartonSize: '', stock: 100, category: '', tagsInput: '', desc: '', images: [], variantLabel: '', variants: [] 
-      });
+      setSelectedItem(
+        item
+          ? { ...item, isPublished: Boolean(item.isPublished) }
+          : { 
+              name: '', retail: 0, ws: 0, bulk: 0, retailMoq: 1, wsMoq: 1, bulkMoq: 1, 
+              packSize: 1, cartonSize: '', stock: 100, category: '', tagsInput: '', desc: '', 
+              images: [], variantLabel: '', variants: [], isPublished: true 
+            }
+      );
     } else if (type === 'customer') {
       setSelectedItem(item || { name: '', email: '', phone: '', tier: 'wholesale', status: 'pre_approved' });
     }
@@ -300,6 +306,7 @@ const AdminDashboard = () => {
           bulk: v.bulk ? Number(v.bulk) : null,
           image: v.image || null
         })),
+        isPublished: Boolean(selectedItem.isPublished),
         updatedAt: serverTimestamp()
       };
 
@@ -423,7 +430,6 @@ const AdminDashboard = () => {
     }
   };
 
-  // ✨ FIX: Complete protection against async state race-condition updates
   const handleProductCardDrop = async (e, product) => {
     e.preventDefault();
     e.stopPropagation();
@@ -438,11 +444,13 @@ const AdminDashboard = () => {
       
       const targetProduct = product || { 
         name: '', retail: 0, ws: 0, bulk: 0, retailMoq: 1, wsMoq: 1, bulkMoq: 1, 
-        packSize: 1, cartonSize: '', stock: 100, category: '', tagsInput: '', desc: '', images: [], variantLabel: '', variants: [] 
+        packSize: 1, cartonSize: '', stock: 100, category: '', tagsInput: '', desc: '', 
+        images: [], variantLabel: '', variants: [], isPublished: true 
       };
 
       const updatedProduct = {
         ...targetProduct,
+        isPublished: Boolean(targetProduct.isPublished),
         images: [...(targetProduct.images || []), ...newImageUrls]
       };
 
@@ -566,7 +574,7 @@ const AdminDashboard = () => {
               
               const rawCarton = row.Carton_Size || row.cartonSize || row.carton;
 
-              batch.set(docRef, {
+              const rowPayload = {
                 name: safeTitle,
                 retail: Number(row.Retail_Price || row.retail) || 0,
                 ws: Number(row.WS_Price || row.ws || row.wholesalePrice) || 0,
@@ -580,8 +588,15 @@ const AdminDashboard = () => {
                 desc: DOMPurify.sanitize(row.Description || row.desc || row.description || ""),
                 category: DOMPurify.sanitize(row.Category || row.category || row.cat || ""), 
                 tags: tagsArray, 
-                images: imageArray, 
-              }, { merge: true }); 
+                images: imageArray,
+              };
+
+              // Keep newly imported bulk products hidden as drafts by default
+              if (!existingProduct) {
+                rowPayload.isPublished = false;
+              }
+
+              batch.set(docRef, rowPayload, { merge: true }); 
               count++;
             });
             await batch.commit(); 
@@ -612,6 +627,7 @@ const AdminDashboard = () => {
   const exportProducts = () => {
     const exportData = products.map(p => ({
       ID: p.id, Name: p.name, Category: p.category || p.cat, Tags: (p.tags || []).join(', '), Stock: p.stock || 0,
+      Published: p.isPublished ? 'Yes' : 'No',
       Retail_Price: p.retail, WS_Price: p.ws, Bulk_Price: p.bulk,
       Retail_MOQ: p.retailMoq, WS_MOQ: p.wsMoq, Bulk_MOQ: p.bulkMoq, 
       Pack_Size: p.packSize,
@@ -633,6 +649,8 @@ const AdminDashboard = () => {
 
   const filteredProducts = useMemo(() => {
     return products.filter(p => {
+      if (publishFilter === 'live' && p.isPublished !== true) return false;
+      if (publishFilter === 'drafts' && p.isPublished === true) return false;
       if (showMissingImagesOnly && p.images && p.images.length > 0) return false;
       const q = searchQuery.toLowerCase();
       return (p.name || '').toLowerCase().includes(q) || 
@@ -644,7 +662,7 @@ const AdminDashboard = () => {
       if (sortBy === 'nameAsc') return (a.name || '').localeCompare(b.name || '');
       return 0; 
     });
-  }, [products, searchQuery, sortBy, showMissingImagesOnly]);
+  }, [products, searchQuery, sortBy, showMissingImagesOnly, publishFilter]);
 
   const filteredActiveCustomers = useMemo(() => {
     return customers
@@ -711,9 +729,14 @@ const AdminDashboard = () => {
       {activeTab === 'inventory' && (
         <div className="space-y-4">
           <div className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm flex flex-col md:flex-row gap-4 justify-between items-center">
-            <div className="flex w-full md:w-auto gap-2">
-              <input type="text" placeholder="Search products or tags..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="w-full md:w-64 px-4 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-[#D4AF37] focus:outline-none text-sm" />
-              <select value={sortBy} onChange={(e) => setSortBy(e.target.value)} className="px-4 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-[#D4AF37] focus:outline-none text-sm bg-white cursor-pointer">
+            <div className="flex flex-wrap w-full md:w-auto gap-2">
+              <input type="text" placeholder="Search products or tags..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="w-full md:w-56 px-4 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-[#D4AF37] focus:outline-none text-sm" />
+              <select value={publishFilter} onChange={(e) => setPublishFilter(e.target.value)} className="px-3 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-[#D4AF37] focus:outline-none text-sm bg-white cursor-pointer font-semibold text-gray-700">
+                <option value="all">All Status ({products.length})</option>
+                <option value="live">Live Only ({products.filter(p => p.isPublished === true).length})</option>
+                <option value="drafts">Hidden Drafts ({products.filter(p => p.isPublished !== true).length})</option>
+              </select>
+              <select value={sortBy} onChange={(e) => setSortBy(e.target.value)} className="px-3 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-[#D4AF37] focus:outline-none text-sm bg-white cursor-pointer">
                 <option value="newest">Newest</option>
                 <option value="nameAsc">A - Z</option>
                 <option value="priceAsc">Price: Low to High</option>
@@ -721,7 +744,7 @@ const AdminDashboard = () => {
               </select>
             </div>
             
-            <div className="flex w-full md:w-auto gap-2">
+            <div className="flex flex-wrap w-full md:w-auto gap-2">
               <label className="flex items-center gap-2 bg-white border border-gray-300 px-3 py-2 rounded-md text-sm font-semibold text-gray-700 cursor-pointer hover:bg-gray-50 transition shadow-sm">
                 <input 
                   type="checkbox" 
@@ -769,8 +792,13 @@ const AdminDashboard = () => {
                     </div>
                   )}
                   <div>
-                    <h4 className="font-bold text-gray-900 line-clamp-1 flex items-center gap-2">
+                    <h4 className="font-bold text-gray-900 line-clamp-1 flex items-center gap-2 flex-wrap">
                       {product.name || 'Unnamed'} 
+                      {product.isPublished === true ? (
+                        <span className="text-[9px] bg-green-50 text-green-700 px-1.5 py-0.5 rounded border border-green-200 font-bold tracking-wider">LIVE</span>
+                      ) : (
+                        <span className="text-[9px] bg-gray-100 text-gray-500 px-1.5 py-0.5 rounded border border-gray-300 font-bold tracking-wider">DRAFT</span>
+                      )}
                       {product.variants?.length > 0 && <span className="text-[9px] bg-gray-100 text-gray-600 px-1.5 py-0.5 rounded border border-gray-200">+{product.variants.length} Options</span>}
                       {product.stock <= 0 && <span className="text-[9px] bg-red-100 text-red-600 px-1.5 py-0.5 rounded border border-red-200 font-bold tracking-wider">OUT OF STOCK</span>}
                     </h4>
@@ -1117,6 +1145,31 @@ const AdminDashboard = () => {
                         </span>
                       )}
                     </div>
+                  </div>
+
+                  {/* STOREFRONT VISIBILITY TOGGLE */}
+                  <div className="flex items-center justify-between bg-[#F9F8F6] p-3.5 rounded-xl border border-gray-200">
+                    <div>
+                      <span className="block text-xs font-bold uppercase text-gray-800 tracking-wide">
+                        Live on Storefront
+                      </span>
+                      <span className="text-[11px] text-gray-500">
+                        {selectedItem?.isPublished ? 'Visible to customers' : 'Hidden draft (Admin only)'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedItem(prev => ({ ...prev, isPublished: !prev?.isPublished }))}
+                      className={`w-12 h-6 rounded-full p-1 flex items-center transition-colors duration-200 ${
+                        selectedItem?.isPublished ? 'bg-[#D4AF37]' : 'bg-gray-300'
+                      }`}
+                    >
+                      <div
+                        className={`bg-white w-4 h-4 rounded-full shadow-md transform transition-transform duration-200 ${
+                          selectedItem?.isPublished ? 'translate-x-6' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
                   </div>
 
                   <div>

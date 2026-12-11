@@ -12,70 +12,85 @@ import {
   updateProfile, 
   signOut        
 } from 'firebase/auth';
-import { doc, setDoc, getDoc, updateDoc } from 'firebase/firestore'; 
+import { doc, setDoc, getDoc } from 'firebase/firestore'; 
 
 const AuthPage = () => {
   const navigate = useNavigate();
   
-  // Navigation & States
   const [authMethod, setAuthMethod] = useState('email'); 
   const [isLogin, setIsLogin] = useState(true);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   
-  // Email/Password States
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   
-  // Extra Sign-Up Details (Email)
   const [fullName, setFullName] = useState('');
   const [contactNumber, setContactNumber] = useState('');
+  const [referralCode, setReferralCode] = useState('');
   
-  // Phone OTP States
   const [phoneNumber, setPhoneNumber] = useState('');
   const [otp, setOtp] = useState('');
   const [otpSent, setOtpSent] = useState(false);
 
-  // Onboarding States for Phone Auth
   const [isNewUserSetup, setIsNewUserSetup] = useState(false);
   const [verifiedUser, setVerifiedUser] = useState(null); 
   const [newUserName, setNewUserName] = useState('');
   const [newUserCompany, setNewUserCompany] = useState('');
 
-  const ADMIN_EMAIL = "garvgiftgallery@gmail.com"; // Your Admin Email
+  const ADMIN_EMAIL = "garvgiftgallery@gmail.com";
 
-  // Initialize invisible reCAPTCHA
   useEffect(() => {
     if (!window.recaptchaVerifier) {
       window.recaptchaVerifier = new RecaptchaVerifier(auth, 'recaptcha-container', {
         size: 'invisible',
-        callback: (response) => {}
+        callback: () => {}
       });
     }
   }, []);
 
-  // ------------------------------------
-  // DATABASE HELPER
-  // ------------------------------------
+  // Check referral/access code in Firestore
+  const validateReferralCode = async (code) => {
+    if (!code || !code.trim()) return null;
+    try {
+      const cleanCode = code.trim().toUpperCase();
+      const codeDoc = await getDoc(doc(db, 'referralCodes', cleanCode));
+      if (codeDoc.exists()) {
+        return codeDoc.data(); // e.g., { tier: 'wholesale', autoApprove: false }
+      }
+    } catch (e) {
+      console.warn("Error validating referral code:", e);
+    }
+    return null;
+  };
+
   const ensureUserInDB = async (user, additionalData = {}) => {
     const docRef = doc(db, 'customers', user.uid);
     const docSnap = await getDoc(docRef);
     if (!docSnap.exists()) {
+      let targetTier = 'retail';
+      let targetStatus = 'pending';
+
+      if (additionalData.codeData) {
+        targetTier = additionalData.codeData.tier || 'wholesale';
+        if (additionalData.codeData.autoApprove) {
+          targetStatus = 'active';
+        }
+      }
+
       await setDoc(docRef, {
         name: user.displayName || additionalData.name || 'Valued Customer',
         email: user.email || additionalData.email || '',
         phone: user.phoneNumber || additionalData.phone || '',
-        tier: 'retail',         
-        status: 'pending', // 🔒 strictly pending     
+        tier: targetTier,         
+        status: targetStatus,
+        referralCodeUsed: additionalData.referralCode || null,
         createdAt: new Date()
       });
     }
   };
 
-  // ------------------------------------
-  // EMAIL / PASSWORD HANDLER 
-  // ------------------------------------
   const handleEmailAuth = async (e) => {
     e.preventDefault();
     setError('');
@@ -91,9 +106,8 @@ const AuthPage = () => {
         const userDocSnap = await getDoc(userDocRef);
         const userData = userDocSnap.exists() ? userDocSnap.data() : null;
         
-        // 🔒 SECURITY GATE: Block login if status is pending
         if (userData?.status === 'pending' && user.email !== ADMIN_EMAIL) {
-          await signOut(auth); // Kick them out instantly
+          await signOut(auth);
           setError('Your account is currently under review. Please wait for Admin approval to log in.');
           setIsLoading(false);
           return;
@@ -107,15 +121,65 @@ const AuthPage = () => {
           return;
         }
 
-        window.location.href = '/'; // Successful login
+        window.location.href = '/';
       } else {
-        if (!fullName.trim()) throw new Error('Full Name is required.');
+        /* if (!fullName.trim()) throw new Error('Full Name is required.');
+        
+        let codeData = null;
+        if (referralCode.trim()) {
+          codeData = await validateReferralCode(referralCode);
+          if (!codeData) {
+            throw new Error('Invalid Referral / Access Code entered.');
+          }
+        }
+
         const userCredential = await createUserWithEmailAndPassword(auth, email, password);
         await updateProfile(userCredential.user, { displayName: fullName.trim() });
         await ensureUserInDB(userCredential.user, { 
           name: fullName.trim(), 
           phone: contactNumber.trim(), 
-          email: email.trim()
+          email: email.trim(),
+          referralCode: referralCode.trim().toUpperCase(),
+          codeData
+        });
+        
+        await sendEmailVerification(userCredential.user);
+        await signOut(auth);
+
+        setMessage('Account created! Please verify your email. If applicable, your referral benefits will activate once verified.');
+        setIsLogin(true); 
+        setFullName('');
+        setContactNumber('');
+        setEmail('');
+        setPassword('');
+        setReferralCode(''); */
+
+        if (!fullName.trim()) throw new Error('Full Name is required.');
+
+        // 1. Create the Auth account first so request.auth is established
+        const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+        await updateProfile(userCredential.user, { displayName: fullName.trim() });
+
+        // 2. Validate referral code with authenticated credentials
+        let codeData = null;
+        if (referralCode.trim()) {
+          try {
+            codeData = await validateReferralCode(referralCode);
+            if (!codeData) {
+              console.warn("Invalid referral code. Defaulting to standard retail.");
+            }
+          } catch (codeErr) {
+            console.warn("Could not verify referral code:", codeErr);
+          }
+        }
+
+        // 3. Save profile to Firestore with authenticated permissions
+        await ensureUserInDB(userCredential.user, { 
+          name: fullName.trim(), 
+          phone: contactNumber.trim(), 
+          email: email.trim(),
+          referralCode: referralCode.trim().toUpperCase(),
+          codeData
         });
         
         await sendEmailVerification(userCredential.user);
@@ -127,6 +191,7 @@ const AuthPage = () => {
         setContactNumber('');
         setEmail('');
         setPassword('');
+        setReferralCode('');
       }
     } catch (err) {
       if (err.code === 'auth/email-already-in-use') setError('This email is already registered. Please log in.');
@@ -137,9 +202,6 @@ const AuthPage = () => {
     }
   };
 
-  // ------------------------------------
-  // GOOGLE AUTH HANDLER
-  // ------------------------------------
   const handleGoogleAuth = async () => {
     setError('');
     setIsLoading(true);
@@ -151,9 +213,8 @@ const AuthPage = () => {
       const userDocRef = doc(db, 'customers', result.user.uid);
       const docSnap = await getDoc(userDocRef);
 
-      // 🔒 SECURITY GATE: Block login if status is pending
       if (docSnap.data()?.status === 'pending' && result.user.email !== ADMIN_EMAIL) {
-        await signOut(auth); // Kick them out
+        await signOut(auth);
         setError('Your account has been received and is pending Admin approval.');
         setIsLoading(false);
         return;
@@ -167,9 +228,6 @@ const AuthPage = () => {
     }
   };
 
-  // ------------------------------------
-  // PHONE AUTH HANDLERS
-  // ------------------------------------
   const handleSendOtp = async (e) => {
     e.preventDefault();
     setError('');
@@ -204,7 +262,6 @@ const AuthPage = () => {
       const docSnap = await getDoc(docRef);
 
       if (docSnap.exists()) {
-        // 🔒 SECURITY GATE: Block returning user if status is pending
         if (docSnap.data().status === 'pending') {
           await signOut(auth);
           setError('Your account is currently under review. Please wait for Admin approval.');
@@ -213,7 +270,6 @@ const AuthPage = () => {
         }
         window.location.href = '/'; 
       } else {
-        // New User -> Trigger Name Capture Flow
         setVerifiedUser(user);
         setIsNewUserSetup(true);
       }
@@ -224,7 +280,6 @@ const AuthPage = () => {
     }
   };
 
-  // Handle final step of New User Setup via Phone
   const handleCompleteSetup = async (e) => {
     e.preventDefault();
     if (!newUserName.trim()) {
@@ -233,30 +288,47 @@ const AuthPage = () => {
     }
     setIsLoading(true);
     try {
+      let codeData = null;
+      if (referralCode.trim()) {
+        codeData = await validateReferralCode(referralCode);
+        if (!codeData) {
+          throw new Error('Invalid Referral / Access Code entered.');
+        }
+      }
+
       await updateProfile(verifiedUser, { displayName: newUserName.trim() });
 
-      // 🔒 SECURITY GATE: Save as strictly PENDING
+      let targetTier = 'retail';
+      let targetStatus = 'pending';
+
+      if (codeData) {
+        targetTier = codeData.tier || 'wholesale';
+        if (codeData.autoApprove) {
+          targetStatus = 'active';
+        }
+      }
+
       await setDoc(doc(db, 'customers', verifiedUser.uid), {
         name: newUserName.trim(),
         company: newUserCompany.trim() || '',
         phone: verifiedUser.phoneNumber || '',
         email: '',
-        tier: 'retail',
-        status: 'pending', // MUST BE PENDING
+        tier: targetTier,
+        status: targetStatus,
+        referralCodeUsed: referralCode.trim().toUpperCase() || null,
         createdAt: new Date()
       });
 
-      // Sign out immediately so they can't access the site yet
       await signOut(auth);
       
-      // Reset UI and show success message
       setIsNewUserSetup(false);
       setOtpSent(false);
       setPhoneNumber('');
       setOtp('');
-      setMessage('Setup complete! Your account is now pending Admin approval.');
+      setReferralCode('');
+      setMessage('Setup complete! Your account is now pending Admin review.');
     } catch (err) {
-      setError('Failed to save profile. Please try again.');
+      setError(err.message || 'Failed to save profile. Please try again.');
       console.error(err);
     } finally {
       setIsLoading(false);
@@ -268,19 +340,13 @@ const AuthPage = () => {
       <div id="recaptcha-container"></div>
 
       <div className="w-full max-w-md bg-white p-8 rounded-xl shadow-lg border border-gray-100 relative overflow-hidden">
-        
         {isNewUserSetup ? (
           <div className="animate-fade-in">
-            <div className="flex justify-center mb-4">
-              <div className="h-12 w-12 bg-green-100 rounded-full flex items-center justify-center text-green-600">
-                <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7"></path></svg>
-              </div>
-            </div>
             <h2 className="text-2xl font-bold text-center mb-2 tracking-wide text-black">
               Number Verified!
             </h2>
             <p className="text-center text-gray-500 text-sm mb-6">
-              Just a few quick details to set up your account request.
+              Just a few quick details to complete your registration.
             </p>
 
             {error && <div className="bg-red-50 text-red-600 p-3 rounded-md text-sm mb-4 text-center border border-red-200">{error}</div>}
@@ -302,6 +368,15 @@ const AuthPage = () => {
                   type="text" value={newUserCompany} onChange={(e) => setNewUserCompany(e.target.value)}
                   className="w-full p-3 border border-gray-300 rounded-md focus:ring-2 focus:ring-[#D4AF37] focus:outline-none"
                   placeholder="Gifts & Co."
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-gray-700 uppercase mb-1">Referral / Access Code <span className="text-gray-400 font-normal lowercase">(Optional)</span></label>
+                <input 
+                  disabled={isLoading}
+                  type="text" value={referralCode} onChange={(e) => setReferralCode(e.target.value.toUpperCase())}
+                  className="w-full p-3 border border-gray-300 rounded-md focus:ring-2 focus:ring-[#D4AF37] focus:outline-none font-mono uppercase"
+                  placeholder="WHOLESALE2026"
                 />
               </div>
               <button 
@@ -361,6 +436,17 @@ const AuthPage = () => {
                           type="tel" value={contactNumber} onChange={(e) => setContactNumber(e.target.value)}
                           className="w-full p-3 border border-gray-300 rounded-md focus:ring-2 focus:ring-[#D4AF37] focus:outline-none disabled:bg-gray-50"
                           placeholder="+91 9811X XXXXX"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-1">
+                          Referral / Access Code <span className="text-gray-400 font-normal text-xs">(Optional)</span>
+                        </label>
+                        <input 
+                          disabled={isLoading}
+                          type="text" value={referralCode} onChange={(e) => setReferralCode(e.target.value.toUpperCase())}
+                          className="w-full p-3 border border-gray-300 rounded-md focus:ring-2 focus:ring-[#D4AF37] focus:outline-none disabled:bg-gray-50 font-mono uppercase"
+                          placeholder="WHOLESALE2026"
                         />
                       </div>
                     </>

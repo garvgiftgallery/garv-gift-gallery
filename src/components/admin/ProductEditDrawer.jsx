@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { updateDoc, doc, addDoc, collection, serverTimestamp } from 'firebase/firestore';
-import { db } from '../../firebase';
+import { ref, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
+import { db, storage } from '../../firebase';
 import DOMPurify from 'dompurify';
+import heic2any from 'heic2any';
 
 const QUICK_TAGS = ["Brass", "Gift", "Corporate", "Home Decor", "Premium", "Diwali", "Lamp", "Handicraft"];
 
@@ -11,18 +13,131 @@ const ProductEditDrawer = ({ item, activeImage, onClose, onSaveSuccess }) => {
     retailMoq: 1, wsMoq: 1, bulkMoq: 1, 
     packSize: 1, cartonSize: '', stock: 100, 
     category: '', tagsInput: '', desc: '', images: [], 
-    variantLabel: '', variants: []
+    variantLabel: '', variants: [], isPublished: true
   });
   const [isSaving, setIsSaving] = useState(false);
+  const [isUploadingVariantImg, setIsUploadingVariantImg] = useState(false);
 
   useEffect(() => {
     if (item) {
       setFormData({
         ...item,
-        tagsInput: item.tagsInput || (item.tags ? item.tags.join(', ') : '')
+        tagsInput: item.tagsInput || (item.tags ? item.tags.join(', ') : ''),
+        variants: item.variants || [],
+        isPublished: item.id ? Boolean(item.isPublished) : (item.isPublished ?? true)
       });
     }
   }, [item]);
+
+  const convertToWebP = async (originalFile) => {
+    let fileToProcess = originalFile;
+    const isHeic = originalFile.type === "image/heic" || originalFile.type === "image/heif" || originalFile.name?.toLowerCase().endsWith(".heic");
+    if (isHeic) {
+      try {
+        const convertedBlob = await heic2any({ blob: originalFile, toType: "image/jpeg", quality: 0.9 });
+        const finalBlob = Array.isArray(convertedBlob) ? convertedBlob[0] : convertedBlob;
+        fileToProcess = new File([finalBlob], originalFile.name.replace(/\.[^/.]+$/, ".jpg"), { type: "image/jpeg" });
+      } catch (error) {
+        throw new Error("Failed to process HEIC file.");
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.readAsDataURL(fileToProcess);
+      reader.onload = (event) => {
+        const img = new Image();
+        img.src = event.target.result;
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          const MAX_WIDTH = 1200;
+          let width = img.width;
+          let height = img.height;
+
+          if (width > MAX_WIDTH) {
+            height = Math.round((height * MAX_WIDTH) / width);
+            width = MAX_WIDTH;
+          }
+
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, width, height);
+
+          canvas.toBlob((blob) => {
+            if (blob) {
+              resolve(new File([blob], (originalFile.name || 'product').replace(/\.[^/.]+$/, "") + ".webp", { type: "image/webp" }));
+            } else {
+              reject(new Error("Canvas conversion failed"));
+            }
+          }, 'image/webp', 0.85); 
+        };
+        img.onerror = () => reject(new Error("Failed to load image onto canvas"));
+      };
+      reader.onerror = (error) => reject(error);
+    });
+  };
+
+  const uploadActiveStagedImage = async (imgObj) => {
+    if (!imgObj) return null;
+    // If it's already a permanent Firebase Storage link, reuse it
+    if (typeof imgObj.url === 'string' && (imgObj.url.startsWith('http') && !imgObj.url.includes('blob:'))) {
+      return imgObj.url;
+    }
+
+    let fileToUpload = imgObj.file;
+    if (!fileToUpload && imgObj.url) {
+      const response = await fetch(imgObj.url);
+      const blob = await response.blob();
+      fileToUpload = new File([blob], imgObj.name || 'product-image.jpg', { type: blob.type || 'image/jpeg' });
+    }
+
+    if (!fileToUpload) return null;
+
+    const webpFile = await convertToWebP(fileToUpload);
+    const storageRef = ref(storage, `product-images/${Date.now()}-${webpFile.name}`);
+    const uploadTask = await uploadBytesResumable(storageRef, webpFile);
+    return await getDownloadURL(uploadTask.ref);
+  };
+
+  const handleVariantImageUpload = async (index, event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+    setIsUploadingVariantImg(true);
+    try {
+      const webpFile = await convertToWebP(file);
+      const storageRef = ref(storage, `product-images/${Date.now()}-var-${webpFile.name}`);
+      const uploadTask = await uploadBytesResumable(storageRef, webpFile);
+      const finalUrl = await getDownloadURL(uploadTask.ref);
+
+      const newVariants = [...(formData.variants || [])];
+      newVariants[index].image = finalUrl; 
+      setFormData(prev => ({ ...prev, variants: newVariants }));
+    } catch (error) {
+      alert('Variant image upload failed: ' + error.message);
+    } finally {
+      setIsUploadingVariantImg(false);
+    }
+  };
+
+  const handleAddVariant = () => {
+    setFormData(prev => ({ 
+      ...prev, 
+      variants: [...(prev.variants || []), { name: '', retail: '', ws: '', bulk: '', image: '' }] 
+    }));
+  };
+
+  const handleVariantChange = (index, field, value) => {
+    const newVariants = [...(formData.variants || [])];
+    newVariants[index][field] = value;
+    setFormData(prev => ({ ...prev, variants: newVariants }));
+  };
+
+  const handleRemoveVariant = (index) => {
+    setFormData(prev => ({
+      ...prev,
+      variants: prev.variants.filter((_, i) => i !== index)
+    }));
+  };
 
   const addQuickTag = (tag) => {
     setFormData(prev => {
@@ -40,9 +155,15 @@ const ProductEditDrawer = ({ item, activeImage, onClose, onSaveSuccess }) => {
         ? formData.tagsInput.split(',').map(t => DOMPurify.sanitize(t.trim())).filter(t => t) 
         : (formData.tags || []);
 
-      const finalImages = activeImage 
-        ? [...(formData.images || []), activeImage.url]
-        : (formData.images || []);
+      let updatedImages = [...(formData.images || [])];
+      
+      // Upload staged active image to permanent Firebase Storage if present
+      if (activeImage) {
+        const permanentUrl = await uploadActiveStagedImage(activeImage);
+        if (permanentUrl && !updatedImages.includes(permanentUrl)) {
+          updatedImages.push(permanentUrl);
+        }
+      }
 
       const payload = {
         name: DOMPurify.sanitize(formData.name || ''),
@@ -58,7 +179,7 @@ const ProductEditDrawer = ({ item, activeImage, onClose, onSaveSuccess }) => {
         bulkMoq: Number(formData.bulkMoq) || 1,
         packSize: Number(formData.packSize) || 1,
         cartonSize: formData.cartonSize ? Number(formData.cartonSize) : null,
-        images: finalImages,
+        images: updatedImages,
         variantLabel: validVariants.length > 0 ? DOMPurify.sanitize(formData.variantLabel || 'Option') : '',
         variants: validVariants.map(v => ({
           name: DOMPurify.sanitize(v.name.trim()),
@@ -67,6 +188,7 @@ const ProductEditDrawer = ({ item, activeImage, onClose, onSaveSuccess }) => {
           bulk: v.bulk ? Number(v.bulk) : null,
           image: v.image || null
         })),
+        isPublished: Boolean(formData.isPublished),
         updatedAt: serverTimestamp()
       };
 
@@ -95,20 +217,19 @@ const ProductEditDrawer = ({ item, activeImage, onClose, onSaveSuccess }) => {
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end pointer-events-none" onKeyDown={handleKeyDown}>
-      {/* ✨ NO BLUR: Transparent click-outside overlay so left image stays 100% sharp and readable */}
       <div className="absolute inset-0 bg-black/10 pointer-events-auto transition-opacity" onClick={onClose} />
       
       <div className="relative w-full max-w-lg bg-white h-full p-6 shadow-2xl overflow-y-auto z-50 flex flex-col justify-between pointer-events-auto border-l border-gray-300">
-        
         <div className="space-y-5">
           <div className="flex justify-between items-center border-b pb-4">
-            <h2 className="text-xl font-bold uppercase tracking-wide text-gray-900">Match & Edit Details</h2>
+            <h2 className="text-xl font-bold uppercase tracking-wide text-gray-900">
+              {formData.id ? 'Match & Edit Product' : '✨ New Product Entry'}
+            </h2>
             <button onClick={onClose} className="text-3xl text-gray-400 hover:text-black leading-none">&times;</button>
           </div>
 
-          {/* ATTACHED IMAGE PREVIEW */}
           <div className="bg-gray-50 p-4 rounded-xl border border-gray-200">
-            <label className="block text-xs font-bold uppercase text-gray-500 mb-2">Image Attachments</label>
+            <label className="block text-xs font-bold uppercase text-gray-500 mb-2">Attached Photos</label>
             <div className="flex flex-wrap gap-2">
               {formData.images?.map((img, idx) => (
                 <div key={idx} className="w-16 h-16 rounded border overflow-hidden relative">
@@ -126,18 +247,17 @@ const ProductEditDrawer = ({ item, activeImage, onClose, onSaveSuccess }) => {
             </div>
           </div>
 
-          {/* TITLE */}
           <div>
             <label className="block text-xs font-bold uppercase text-gray-700 mb-1">Product Title</label>
             <input 
               required
+              placeholder="e.g. Pure Brass Lotus Diya"
               value={formData.name || ''} 
               onChange={e => setFormData({...formData, name: e.target.value})} 
               className="w-full p-3 border border-gray-300 rounded focus:ring-2 focus:ring-[#D4AF37] focus:outline-none" 
             />
           </div>
 
-          {/* CATEGORY & STOCK */}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-bold uppercase text-gray-700 mb-1">Category (Pill)</label>
@@ -160,7 +280,30 @@ const ProductEditDrawer = ({ item, activeImage, onClose, onSaveSuccess }) => {
             </div>
           </div>
 
-          {/* PRICING GRID */}
+          <div className="flex items-center justify-between bg-[#F9F8F6] p-3.5 rounded-xl border border-gray-200">
+            <div>
+              <span className="block text-xs font-bold uppercase text-gray-800 tracking-wide">
+                Live on Storefront
+              </span>
+              <span className="text-[11px] text-gray-500">
+                {formData.isPublished ? 'Visible to customers' : 'Hidden draft (Admin only)'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFormData(prev => ({ ...prev, isPublished: !prev.isPublished }))}
+              className={`w-12 h-6 rounded-full p-1 flex items-center transition-colors duration-200 ${
+                formData.isPublished ? 'bg-[#D4AF37]' : 'bg-gray-300'
+              }`}
+            >
+              <div
+                className={`bg-white w-4 h-4 rounded-full shadow-md transform transition-transform duration-200 ${
+                  formData.isPublished ? 'translate-x-6' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+
           <div className="grid grid-cols-3 gap-2 bg-gray-50 p-3 rounded-lg border border-gray-200">
             <div>
               <label className="block text-[10px] font-bold uppercase text-gray-500 mb-1">Retail (₹)</label>
@@ -191,7 +334,6 @@ const ProductEditDrawer = ({ item, activeImage, onClose, onSaveSuccess }) => {
             </div>
           </div>
 
-          {/* MOQ GRID */}
           <div className="grid grid-cols-3 gap-2 bg-gray-50 p-3 rounded-lg border border-gray-100">
             <div>
               <label className="block text-[10px] font-bold uppercase text-gray-500 mb-1">Ret MOQ</label>
@@ -225,7 +367,6 @@ const ProductEditDrawer = ({ item, activeImage, onClose, onSaveSuccess }) => {
             </div>
           </div>
 
-          {/* TAGS + QUICK-TAG TAP BUTTONS */}
           <div>
             <label className="block text-xs font-bold uppercase text-gray-700 mb-1">Tags (Comma Separated)</label>
             <div className="flex flex-wrap gap-1.5 mb-2">
@@ -249,7 +390,6 @@ const ProductEditDrawer = ({ item, activeImage, onClose, onSaveSuccess }) => {
             />
           </div>
 
-          {/* PACK & CARTON SIZE */}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-bold uppercase text-gray-700 mb-1">Pack Size</label>
@@ -274,7 +414,91 @@ const ProductEditDrawer = ({ item, activeImage, onClose, onSaveSuccess }) => {
             </div>
           </div>
 
-          {/* DESCRIPTION */}
+          <div className="bg-gray-50 p-4 rounded-xl border border-gray-200 space-y-3">
+            <div className="flex justify-between items-center">
+              <label className="block text-xs font-bold uppercase text-gray-800">Variants / Options</label>
+              <button 
+                type="button" 
+                onClick={handleAddVariant} 
+                className="text-[10px] bg-white border border-gray-300 text-gray-800 px-2.5 py-1 rounded hover:bg-gray-100 font-bold uppercase tracking-wider shadow-sm"
+              >
+                + Add Option
+              </button>
+            </div>
+
+            {formData.variants?.length > 0 ? (
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-[10px] font-bold text-gray-500 uppercase mb-1">Variant Category Label</label>
+                  <input 
+                    type="text" 
+                    placeholder="e.g. Finish, Color, Size" 
+                    value={formData.variantLabel || ''} 
+                    onChange={e => setFormData({...formData, variantLabel: e.target.value})} 
+                    className="w-full p-2 border border-gray-300 rounded text-sm focus:outline-none focus:ring-1 focus:ring-[#D4AF37]" 
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  {formData.variants.map((variant, idx) => (
+                    <div key={idx} className="flex flex-col gap-2 p-3 bg-white border border-gray-200 rounded-lg shadow-sm">
+                      <div className="flex gap-2 items-center">
+                        <label className="relative w-11 h-11 bg-gray-100 border border-dashed border-gray-400 rounded overflow-hidden flex-shrink-0 cursor-pointer hover:border-[#D4AF37] flex items-center justify-center transition-colors">
+                          {variant.image ? (
+                            <img src={variant.image} alt="Variant" className="w-full h-full object-cover" />
+                          ) : (
+                            <span className="text-gray-400 text-[8px] text-center leading-tight font-bold uppercase">+<br/>Img</span>
+                          )}
+                          <input 
+                            type="file" 
+                            accept="image/*, .heic, .heif" 
+                            className="hidden" 
+                            onChange={(e) => handleVariantImageUpload(idx, e)} 
+                            disabled={isUploadingVariantImg} 
+                          />
+                        </label>
+
+                        <input 
+                          type="text" 
+                          placeholder={`Option ${idx + 1} Name (e.g. Gold)`} 
+                          value={variant.name || ''} 
+                          onChange={e => handleVariantChange(idx, 'name', e.target.value)} 
+                          className="flex-1 p-2 border border-gray-300 rounded text-sm focus:outline-none focus:ring-1 focus:ring-[#D4AF37]" 
+                          required 
+                        />
+                        
+                        <button 
+                          type="button" 
+                          onClick={() => handleRemoveVariant(idx)} 
+                          className="text-red-400 hover:text-red-600 font-bold px-2 text-xl leading-none"
+                        >
+                          &times;
+                        </button>
+                      </div>
+                      
+                      <div className="grid grid-cols-3 gap-2">
+                        <div>
+                          <label className="block text-[9px] font-bold text-gray-400 uppercase">Ret (Opt)</label>
+                          <input type="number" placeholder="₹" value={variant.retail || ''} onChange={e => handleVariantChange(idx, 'retail', e.target.value)} className="w-full p-1.5 border border-gray-300 rounded text-xs" />
+                        </div>
+                        <div>
+                          <label className="block text-[9px] font-bold text-gray-400 uppercase">WS (Opt)</label>
+                          <input type="number" placeholder="₹" value={variant.ws || ''} onChange={e => handleVariantChange(idx, 'ws', e.target.value)} className="w-full p-1.5 border border-gray-300 rounded text-xs" />
+                        </div>
+                        <div>
+                          <label className="block text-[9px] font-bold text-gray-400 uppercase">Bulk (Opt)</label>
+                          <input type="number" placeholder="₹" value={variant.bulk || ''} onChange={e => handleVariantChange(idx, 'bulk', e.target.value)} className="w-full p-1.5 border border-gray-300 rounded text-xs" />
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-gray-400 italic">No variants added yet. Click "+ Add Option" if this item comes in multiple finishes/sizes.</p>
+            )}
+          </div>
+
           <div>
             <label className="block text-xs font-bold uppercase text-gray-700 mb-1">Description</label>
             <textarea 
@@ -286,13 +510,12 @@ const ProductEditDrawer = ({ item, activeImage, onClose, onSaveSuccess }) => {
           </div>
         </div>
 
-        {/* SAVE BUTTON */}
         <button 
           onClick={handleSave}
-          disabled={isSaving}
-          className="w-full bg-[#111111] text-white py-4 font-bold uppercase tracking-widest mt-6 rounded hover:bg-black transition flex justify-center items-center gap-2 shadow-lg"
+          disabled={isSaving || isUploadingVariantImg}
+          className="w-full bg-[#111111] text-white py-4 font-bold uppercase tracking-widest mt-6 rounded hover:bg-black transition flex justify-center items-center gap-2 shadow-lg disabled:opacity-50"
         >
-          {isSaving ? 'Saving...' : 'Save & Remove From Queue'}
+          {isSaving ? 'Uploading & Saving...' : 'Save & Remove From Queue'}
           <span className="text-[10px] text-gray-400 bg-[#222] px-2 py-0.5 rounded border border-gray-700 font-normal">Cmd + Enter</span>
         </button>
       </div>
